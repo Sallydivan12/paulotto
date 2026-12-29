@@ -138,11 +138,43 @@ const GH = !(window.google && google.script && google.script.run);
 function call(action, args) {
   if (!GH) return new Promise((res, rej) => google.script.run.withSuccessHandler(res).withFailureHandler(rej).api(BOOT.u, BOOT.k, action, args || {}));
   return fetch(API_URL, { method: 'POST', headers: { 'Content-Type': 'text/plain;charset=utf-8' }, body: JSON.stringify({ u: BOOT.u, k: BOOT.k, action: action, a: args || {}, base: location.origin + location.pathname }) })
-    .then(r => r.json(), () => { throw new Error('Ingen internetanslutning just nu.'); })
+    .then(r => r.json(), () => { throw Object.assign(new Error('Ingen internetanslutning just nu.'), { offline: true }); })
     .then(j => { if (j && j.error) throw new Error(j.error); return j; });
 }
 const CACHE = 'rutiner_' + BOOT.u;
 function saveCache() { try { if (S && S.buckets) localStorage.setItem(CACHE, JSON.stringify(Object.assign({}, S, { habits: HAB, todo: TODO }))); } catch (e) {} }
+// ---------- Utan internet: ändringar köas och skickas senare ----------
+const QKEY = 'rutiner_ko_' + BOOT.u;
+const QOK = ['done', 'undo', 'skip', 'answer', 'setHabitVal', 'saveHabit', 'moveHabit', 'todoItem', 'todoList', 'setPref'];
+function qGet() { try { return JSON.parse(localStorage.getItem(QKEY) || '[]'); } catch (e) { return []; } }
+function qSet(q) { try { localStorage.setItem(QKEY, JSON.stringify(q)); } catch (e) {} }
+let QRUN = null;
+function flushQueue() {
+  if (QRUN) return QRUN;
+  QRUN = (async () => {
+    let q = qGet();
+    while (q.length) {
+      try { await call(q[0].action, q[0].args); }
+      catch (e) { if (e.offline) return false; toast(e.message || String(e)); }
+      q = qGet(); q.shift(); qSet(q);
+    }
+    return true;
+  })().finally(() => { QRUN = null; });
+  return QRUN;
+}
+async function send(action, args) {
+  if (GH && QOK.indexOf(action) >= 0) {
+    if (qGet().length && !(await flushQueue())) { const q = qGet(); q.push({ action, args }); qSet(q); throw Object.assign(new Error('Sparas när du har internet igen'), { queued: true }); }
+    try { return await call(action, args); }
+    catch (e) {
+      if (!e.offline) throw e;
+      const q = qGet(); q.push({ action, args }); qSet(q);
+      throw Object.assign(new Error('Sparas när du har internet igen'), { queued: true });
+    }
+  }
+  return call(action, args);
+}
+window.addEventListener('online', () => { if (S) load(); });
 function readCache() { try { return JSON.parse(localStorage.getItem(CACHE) || 'null'); } catch (e) { return null; } }
 function busy(on) { $('#busy').style.width = on ? '70%' : '0'; }
 function toast(msg) { const t = $('#toast'); t.textContent = msg; t.style.display = 'block'; clearTimeout(t._h); t._h = setTimeout(() => t.style.display = 'none', 3500); }
@@ -153,10 +185,10 @@ async function act(action, args, msg, opt) {
   if (opt) { try { opt(); } catch (e) {} closeModal(); render(); if (msg) toast(msg); }
   busy(true);
   try {
-    const r = await call(action, args);
+    const r = await send(action, args);
     if (my === SEQ) { S = r; if (r.habits) HAB = r.habits; if (r.todo && !TPENDING) TODO = r.todo; render(); if (GH) saveCache(); }
     if (!opt) { closeModal(); if (msg) toast(msg); }
-  } catch (e) { toast(e.message || String(e)); if (opt) load(); }
+  } catch (e) { toast(e.message || String(e)); if (e.queued) saveCache(); else if (opt) load(); }
   finally { if (my === SEQ) busy(false); }
 }
 function allCards() { const b = S.buckets; return [b.req, b.over, b.today, b.month, b.later, b.done, b.partner]; }
@@ -170,11 +202,21 @@ function optDone(key) {
 }
 function optEdit(key, fn) { return () => { for (const l of allCards()) l.forEach(c => { if (c.key === key) fn(c); }); }; }
 let FIRST = true;
+// skicka köade ändringar först; utan internet visas det som finns sparat i telefonen
+async function qReady() {
+  if (!GH || !qGet().length) return true;
+  busy(true);
+  const ok = await flushQueue();
+  busy(false);
+  if (!ok) { if (S) toast('Ingen internet. Det du gör sparas och skickas senare.'); return false; }
+  return true;
+}
+if (GH && 'serviceWorker' in navigator && location.protocol === 'https:') { try { navigator.serviceWorker.register('sw.js'); } catch (e) {} }
 async function load() {
   if (!BOOT.u || !BOOT.k) { $('#main').innerHTML = '<div class="empty">Öppna appen via din personliga länk. Länken finns i installationsguiden.</div>'; return; }
   if (FIRST && BOOT.initial) { FIRST = false; S = BOOT.initial; HAB = S.habits || null; TODO = S.todo || null; render(); }
-  else if (FIRST && GH && readCache()) { FIRST = false; S = readCache(); HAB = S.habits || null; TODO = S.todo || null; render(); await act('state'); }
-  else { FIRST = false; await act('state'); }
+  else if (FIRST && GH && readCache()) { FIRST = false; S = readCache(); HAB = S.habits || null; TODO = S.todo || null; render(); if (await qReady()) await act('state'); }
+  else { FIRST = false; if (await qReady()) await act('state'); }
   if (S && TAB === 'mer') { loadHist(); if (MERSUB === 'stat') loadStats(); }
 }
 async function loadStats() {
@@ -384,17 +426,43 @@ async function loadHabits() {
   busy(true);
   try { HAB = (await call('habits')).habits; if (TAB === 'vanor') render(); } catch (e) { toast(e.message); } finally { busy(false); }
 }
-async function hcall(action, args, msg) {
-  busy(true);
-  try { HAB = (await call(action, args)).habits; if (action !== 'setHabitVal') closeModal(); render(); if (msg) toast(msg); }
-  catch (e) { toast(e.message || String(e)); }
-  finally { busy(false); }
+let HPEND = 0;
+async function hcall(action, args, msg, opt) {
+  if (opt) { try { opt(); } catch (e) {} closeModal(); render(); if (msg) toast(msg); }
+  busy(true); HPEND++;
+  try {
+    const r = await send(action, args);
+    // svar som kommer medan fler ändringar är på väg ignoreras, annars hoppar siffran tillbaka
+    if (HPEND === 1 && !Object.keys(HTIMER).length) { HAB = r.habits; render(); }
+    if (!opt && action !== 'setHabitVal') { closeModal(); render(); if (msg) toast(msg); }
+  }
+  catch (e) { toast(e.message || String(e)); if (e.queued) saveCache(); else if (opt) { try { HAB = (await call('habits')).habits; render(); } catch (x) {} } }
+  finally { HPEND--; if (!HPEND) busy(false); }
+}
+// snabba tryck på + och − skickas som en enda ändring
+const HTIMER = {};
+function hsave(id, d, v) {
+  const key = id + '|' + d;
+  clearTimeout(HTIMER[key]);
+  HTIMER[key] = setTimeout(() => { delete HTIMER[key]; hcall('setHabitVal', { id, date: d, value: v }); }, 600);
 }
 const dAdd = (s, n) => { const d = new Date(s + 'T12:00:00Z'); d.setUTCDate(d.getUTCDate() + n); return d.toISOString().slice(0, 10); };
 const dDow = s => (new Date(s + 'T12:00:00Z').getUTCDay() + 6) % 7;
 const hexA = (hex, a) => { const n = parseInt(hex.slice(1), 16); return `rgba(${n >> 16},${(n >> 8) & 255},${n & 255},${a})`; };
 const isLight = hex => { const n = parseInt(hex.slice(1), 16); return 0.299 * (n >> 16) + 0.587 * ((n >> 8) & 255) + 0.114 * (n & 255) > 160; };
 function hById(id) { return HAB.list.find(h => h.id === id); }
+function hCheck(x) {
+  if (!String(x.name || '').trim()) return 'Ge vanan ett namn.';
+  if (x.freq === 'days' && !(x.days || []).length) return 'Välj minst en dag.';
+  if (x.type === 'levels' && (x.levels || []).filter(l => String(l.name || '').trim()).length < 2) return 'En nivåvana behöver minst två nivåer med namn.';
+  return '';
+}
+function hPut(x) { const i = HAB.list.findIndex(h => h.id === x.id); if (i >= 0) HAB.list[i] = Object.assign({}, HAB.list[i], x); else HAB.list.push(x); }
+function hMove(id, dir) {
+  const act = HAB.list.filter(h => h.active), i = act.findIndex(h => h.id === id), j = i + (dir === 'up' ? -1 : 1);
+  if (i < 0 || j < 0 || j >= act.length) return;
+  const a = HAB.list.indexOf(act[i]), b = HAB.list.indexOf(act[j]); const t = HAB.list[a]; HAB.list[a] = HAB.list[b]; HAB.list[b] = t;
+}
 function hVal(h, d) { const v = (HAB.vals[h.id] || {})[d]; return v === undefined || v === '' ? null : v; }
 function hSched(h, d) { return h.freq !== 'days' || h.days.indexOf(dDow(d)) >= 0; }
 function hGood(h, v) { return v != null && (h.type === 'yesno' ? v === 'y' : h.type === 'count' ? Number(v) >= h.goal : true); }
@@ -560,22 +628,29 @@ document.addEventListener('click', e => {
   else if (a === 'set') {
     const d = b.dataset.d;
     (HAB.vals[id] = HAB.vals[id] || {})[d] = v; closeModal(); render();
-    hcall('setHabitVal', { id, date: d, value: v === '' ? null : v });
+    hsave(id, d, v === '' ? null : v);
   }
   else if (a === 'pc') { PICK.count = Math.max(0, PICK.count + Number(v)); $('#pcount').textContent = PICK.count + ' ' + hById(PICK.id).unit; }
-  else if (a === 'pcsave') { (HAB.vals[PICK.id] = HAB.vals[PICK.id] || {})[PICK.d] = String(PICK.count); closeModal(); render(); hcall('setHabitVal', { id: PICK.id, date: PICK.d, value: PICK.count }); }
+  else if (a === 'pcsave') { (HAB.vals[PICK.id] = HAB.vals[PICK.id] || {})[PICK.d] = String(PICK.count); closeModal(); render(); hsave(PICK.id, PICK.d, PICK.count); }
   else if (a === 'new') newDraft(null);
   else if (a === 'edit') newDraft(hById(id));
-  else if (a === 'restore') { const x = Object.assign({}, hById(id), { active: true }); hcall('saveHabit', { habit: x }, 'Återställd'); }
+  else if (a === 'restore') { const x = Object.assign({}, hById(id), { active: true }); hcall('saveHabit', { habit: x }, 'Återställd', () => hPut(x)); }
   else if (a === 'dset') { syncDraft(); DRAFT[b.dataset.k] = v; editorModal(); }
   else if (a === 'dnum') { syncDraft(); const k = b.dataset.k; DRAFT[k] = Math.max(1, Math.min(k === 'n' ? 7 : 999, Number(DRAFT[k]) + Number(v))); editorModal(); }
   else if (a === 'dday') { syncDraft(); const i = Number(v); DRAFT.days = DRAFT.days.indexOf(i) >= 0 ? DRAFT.days.filter(x => x !== i) : DRAFT.days.concat([i]).sort(); editorModal(); }
   else if (a === 'lvcolor') { syncDraft(); const l = DRAFT.levels[Number(v)]; l.color = LPAL[(LPAL.indexOf(l.color) + 1) % LPAL.length]; editorModal(); }
   else if (a === 'lvadd') { syncDraft(); if (DRAFT.levels.length < 6) DRAFT.levels.push({ name: 'Nivå ' + (DRAFT.levels.length + 1), color: LPAL[(DRAFT.levels.length + 3) % LPAL.length] }); editorModal(); }
   else if (a === 'lvdel') { syncDraft(); if (DRAFT.levels.length > 2) DRAFT.levels.pop(); editorModal(); }
-  else if (a === 'dsave') { syncDraft(); const x = Object.assign({}, DRAFT); if (x.type === 'levels') x.color = x.levels[x.levels.length - 1].color; hcall('saveHabit', { habit: x }, 'Sparat'); }
-  else if (a === 'move') hcall('moveHabit', { id: DRAFT.id, dir: v }, 'Flyttad');
-  else if (a === 'remove') { const x = Object.assign({}, DRAFT, { active: false }); OPEN = null; hcall('saveHabit', { habit: x }, 'Vanan är borttagen'); }
+  else if (a === 'dsave') {
+    syncDraft(); const x = JSON.parse(JSON.stringify(DRAFT));
+    const err = hCheck(x); if (err) { toast(err); return; }
+    if (x.type === 'levels') { x.levels = x.levels.filter(l => l.name.trim()); x.color = x.levels[x.levels.length - 1].color; }
+    if (!x.id) x.id = 'v' + Date.now().toString(36) + Math.floor(Math.random() * 46656).toString(36);
+    x.name = x.name.trim();
+    hcall('saveHabit', { habit: x }, 'Sparat', () => hPut(x));
+  }
+  else if (a === 'move') { const hid = DRAFT.id; hcall('moveHabit', { id: hid, dir: v }, 'Flyttad', () => hMove(hid, v)); }
+  else if (a === 'remove') { const x = Object.assign({}, DRAFT, { active: false }); OPEN = null; hcall('saveHabit', { habit: x }, 'Vanan är borttagen', () => hPut(x)); }
 });
 
 /* ---------- Att göra ---------- */
@@ -602,8 +677,8 @@ async function tcall(action, args, mutate, msg) {
   if (mutate) { try { mutate(); } catch (e) {} render(); if (TI) itemModal(); }
   if (msg) toast(msg);
   const my = ++TSEQ; TPENDING++; busy(true);
-  try { const r = await call(action, args); if (my === TSEQ) { TODO = r.todo; render(); if (TI && tFind(TI)) itemModal(); } }
-  catch (e) { toast(e.message || String(e)); try { TODO = (await call('todo')).todo; render(); } catch (_) {} }
+  try { const r = await send(action, args); if (my === TSEQ) { TODO = r.todo; render(); if (TI && tFind(TI)) itemModal(); } }
+  catch (e) { toast(e.message || String(e)); if (e.queued) saveCache(); else { try { TODO = (await call('todo')).todo; render(); } catch (_) {} } }
   finally { TPENDING--; if (my === TSEQ) busy(false); }
 }
 function tChips(l, x) {
@@ -851,22 +926,43 @@ document.addEventListener('click', e => {
   else if (a === 'skip') act('skip', { key }, 'Frågan är skickad till ' + (S.partner ? S.partner.name : 'den andra'), optEdit(key, c => { c.canSkip = false; c.note = 'Väntar på ' + (S.partner ? S.partner.name : 'den andra') + 's OK att hoppa över'; c.noteTone = 'amber'; }));
   else if (a === 'answer') act('answer', { key, yes: !!b.dataset.yes }, b.dataset.yes ? 'Godkänt' : 'Nekat', () => { S.buckets.req = S.buckets.req.filter(c => c.key !== key); });
   else if (a === 'post') postModal(key);
-  else if (a === 'dopost') act('postpone', { key, date: $('#postDate').value }, 'Uppskjuten');
+  else if (a === 'dopost') {
+    const date = $('#postDate').value, c = findCard(key);
+    if (!date || date < c.postMin || date > c.postMax) { toast('Välj ett datum mellan ' + short(c.postMin) + ' och ' + short(c.postMax) + '.'); return; }
+    act('postpone', { key, date }, 'Uppskjuten till ' + short(date), () => {
+      const x = takeCard(key); if (!x) return;
+      Object.assign(x, { bucket: 'later', meta: 'Uppskjuten till ' + short(date), note: '', canDone: false, canSkip: false, canPost: false, canGift: false, canUndo: false, tone: '' });
+      S.buckets.later.push(x);
+    });
+  }
   else if (a === 'away') awayModal();
-  else if (a === 'doaway') act('addAway', { person: $('#awPerson').value, from: $('#awFrom').value, to: $('#awTo').value, note: $('#awNote').value }, 'Bortaperiod sparad');
-  else if (a === 'rmaway') act('removeAway', { id: b.dataset.id }, 'Borttagen');
+  else if (a === 'doaway') {
+    const w = { person: $('#awPerson').value, from: $('#awFrom').value, to: $('#awTo').value, note: $('#awNote').value };
+    if (!w.from || !w.to || w.to < w.from) { toast('Kontrollera datumen.'); return; }
+    act('addAway', w, 'Bortaperiod sparad', () => { S.away.push({ id: 'tmp', person: w.person, who: pname(w.person), from: w.from, to: w.to, label: short(w.from) + ' – ' + short(w.to), note: w.note }); });
+  }
+  else if (a === 'rmaway') { const id = b.dataset.id; act('removeAway', { id }, 'Borttagen', () => { S.away = S.away.filter(x => x.id !== id); }); }
   else if (a === 'edit') editModal(b.dataset.id);
   else if (a === 'dosave') {
     const task = { id: b.dataset.id, name: $('#tName').value, owner: $('#tOwner').value, type: $('#tType').value,
       days: [...document.querySelectorAll('input[name=tDay]:checked')].map(x => x.value),
       months: [...document.querySelectorAll('input[name=tMonth]:checked')].map(x => Number(x.value)),
       weeks: $('#tWeeks').value, active: !!b.dataset.active };
-    act('saveTask', { task }, b.dataset.active ? 'Sparat' : 'Uppgiften är borttagen');
+    if (task.active) {
+      if (!task.name.trim()) { toast('Uppgiften behöver ett namn.'); return; }
+      if (task.type === 'vecka' && !task.days.length) { toast('Välj minst en veckodag.'); return; }
+      if (task.type === 'månad' && !task.months.length) { toast('Välj minst en månad.'); return; }
+    }
+    act('saveTask', { task }, task.active ? 'Sparat' : 'Uppgiften är borttagen', () => {
+      const old = S.tasks.find(t => t.id && t.id === task.id);
+      const nt = Object.assign({}, old || {}, task, { id: task.id || 'tmp' + Date.now(), name: task.name.trim() });
+      if (old) Object.assign(old, nt); else S.tasks.push(nt);
+    });
   }
   else if (a === 'range') { RANGE = b.dataset.id; STATS = null; render(); if (RANGE !== 'eget' || CUSTOM) loadStats(); }
   else if (a === 'restart') openModal(`<h2>Nystart?</h2><div class="sub">Försenade uppgifter rensas bort och räknas inte som missade. Dagens uppgifter och månadens uppgifter ligger kvar. Statistiken räknas från idag, och all historik sparas under "Allt".</div>
     <div class="btnrow"><button class="btn ghost" data-a="close">Avbryt</button><button class="btn" data-a="dorestart">Nystart</button></div>`);
-  else if (a === 'dorestart') act('statsFrom', { date: S.today }, 'Nystart! Allt försenat är rensat').then(() => { RANGE = 'start'; STATS = null; loadStats(); });
+  else if (a === 'dorestart') act('statsFrom', { date: S.today }, 'Nystart! Allt försenat är rensat', () => { S.buckets.over = []; }).then(() => { RANGE = 'start'; STATS = null; loadStats(); });
   else if (a === 'copy') copyLink(b.dataset.id);
   else if (a === 'wh') { const v = b.dataset.v === '1'; act('setPref', { name: 'widgetHabits', value: v }, v ? 'Vanorna visas i widgeten' : 'Widgeten visar bara städningen', () => { S.widgetHabits = v; }); }
   else if (a === 'openstat') { MERSUB = 'stat'; render(); window.scrollTo(0, 0); loadStats(); }
